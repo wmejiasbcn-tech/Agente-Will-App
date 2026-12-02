@@ -1,0 +1,43 @@
+name: Salud de dependencias
+
+# Revisión diaria, SOLO LECTURA: no cambia código, no abre PR, no despliega, no escribe en GitHub.
+# Si algo está en ROJO el run termina en rojo y GitHub avisa; el checklist de las 08:30 de SENTINEL lo lee.
+# En PR (cuando se toca package*.json, dependabot.yml o esta revisión) corre en modo informe: nunca bloquea.
+on:
+  schedule:
+    - cron: "0 5 * * *" # 05:00 UTC = 06:00 (invierno) / 07:00 (verano) en Madrid, antes de la rutina de las 08:30
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - package.json
+      - package-lock.json
+      - .github/dependabot.yml
+      - .github/workflows/salud-dependencias.yml
+      - scripts/salud-dependencias.mjs
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+jobs:
+  salud:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node (la versión sale de engines en package.json)
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: package.json
+
+      - name: Instalar sin ejecutar scripts de terceros
+        run: npm ci --ignore-scripts
+
+      - name: Revisión de salud de dependencias
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MODO: ${{ github.event_name == 'pull_request' && 'informe' || 'estricto' }}
+        run: node scripts/salud-dependencias.mjs
