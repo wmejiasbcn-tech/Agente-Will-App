@@ -15,14 +15,27 @@ const add = (nivel, id, titulo, detalle = '') => hallazgos.push({ nivel, id, tit
 const run = (cmd, args) => spawnSync(cmd, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
 const json = (txt) => { try { return JSON.parse(txt); } catch { return null; } };
 const major = (v) => Number(String(v).match(/\d+/)?.[0]);
-// ¿Cumple la versión mayor de Node `m` la expresión de engines (p. ej. "^22.20 || ^24.12 || >=25")?
-// Solo entiende lo habitual (^, >=, >, <, <=, X.x, *); si no entiende algo, da por bueno (evita falsas alarmas).
-const nodeCumple = (m, expr) => String(expr).replace(/(>=|<=|>|<|\^|~|=)\s+/g, '$1').split('||').some((cl) => cl.trim().split(/\s+/).every((c) => {
-  const x = c.match(/^(\^|~|>=|<=|>|<|=)?v?(\d+|\*|x)/i);
+// ¿Cumple la versión completa de Node `ver` (p. ej. "24.22.3") la expresión de engines (p. ej. "^22.20 || ^24.12 || >=25")?
+// Entiende lo habitual (^, ~, >=, >, <, <=, =, X.x, *); si no entiende una parte, la da por buena (evita falsas alarmas).
+const partes = (v) => String(v).split('.').map((x) => (/^\d+$/.test(x) ? Number(x) : null));
+const cmp = (a, b) => { for (let i = 0; i < 3; i++) { const d = (a[i] ?? 0) - (b[i] ?? 0); if (d) return d; } return 0; };
+const nodeCumple = (ver, expr) => String(expr).replace(/(>=|<=|>|<|\^|~|=)\s+/g, '$1').split('||').some((cl) => cl.trim().split(/\s+/).every((c) => {
+  const x = c.match(/^(\^|~|>=|<=|>|<|=)?v?((?:\d+|\*|x)(?:\.(?:\d+|\*|x))*)/i);
   if (!x) return true;
-  if (x[2] === '*' || /x/i.test(x[2])) return true;
-  const n = Number(x[2]);
-  switch (x[1]) { case '>=': return m >= n; case '>': return m > n; case '<=': return m <= n; case '<': return m < n; default: return m === n; }
+  const base = partes(x[2]);
+  if (base[0] === null) return true; // * o x
+  const v = partes(ver);
+  const c0 = cmp(v, base.map((n) => n ?? 0));
+  switch (x[1]) {
+    case '>=': return c0 >= 0;
+    case '>': return c0 > 0;
+    case '<=': return c0 <= 0;
+    case '<': return c0 < 0;
+    case '^': return c0 >= 0 && v[0] === base[0];
+    case '~': return c0 >= 0 && v[0] === base[0] && (base[1] === null || base[1] === undefined || v[1] === base[1]);
+    default: // = o sin operador: X, X.Y o X.Y.Z (lo que falte es comodín)
+      return base.every((n, i) => n === null || n === v[i]);
+  }
 }));
 
 const pkg = json(readFileSync('package.json', 'utf8'));
@@ -55,11 +68,18 @@ const lock = existsSync('package-lock.json') ? json(readFileSync('package-lock.j
   if (!ciVersion && !ciFile) prob.push('El CI no fija la versión de Node.');
   if (eng && major(process.versions.node) !== motor) prob.push(`Esta revisión corre en Node ${process.versions.node}, engines pide ${eng}.`);
   // ¿alguna dependencia exige un Node más nuevo que el que declaramos?
-  const exigentes = [];
+  // Se compara con la versión completa que de verdad se usa (setup-node y Vercel toman la última 24.x)
+  // y, aparte, con el suelo que permite engines (24.0.0): lo segundo solo se informa.
+  const exigentes = [], suelo = [];
+  const minimo = `${motor}.0.0`;
   for (const [ruta, p] of Object.entries(lock?.packages ?? {})) {
-    if (ruta && p.engines?.node && motor && !nodeCumple(motor, p.engines.node)) exigentes.push(`${ruta.replace(/^.*node_modules\//, '')} (pide Node ${p.engines.node})`);
+    if (!ruta || !p.engines?.node || !motor) continue;
+    const nombre = `${ruta.replace(/^.*node_modules\//, '')}${p.optional ? ' (opcional)' : ''} (pide Node ${p.engines.node})`;
+    if (!nodeCumple(process.versions.node, p.engines.node)) exigentes.push(nombre);
+    else if (!nodeCumple(minimo, p.engines.node)) suelo.push(nombre);
   }
-  if (exigentes.length) prob.push(`Dependencias que exigen más Node del declarado: ${exigentes.slice(0, 6).join(', ')}.`);
+  if (exigentes.length) prob.push(`Dependencias que no admiten el Node con el que corre esta revisión (${process.versions.node}): ${exigentes.slice(0, 6).join(', ')}.`);
+  if (suelo.length) add('INFO', 'S2', `Dependencias que piden más que el mínimo que permite engines (${eng} admite ${minimo}); hoy no afecta porque CI y Vercel usan la última ${motor}.x`, suelo.slice(0, 8).join('\n'));
   if (prob.length) add('ROJO', 'S2', 'Versión de Node desalineada', prob.join('\n'));
   else add('OK', 'S2', `Node alineado (engines ${eng}, CI ${ciVersion ?? 'desde ' + ciFile}, este run ${process.versions.node})`);
 }
@@ -89,7 +109,7 @@ const vulnerables = new Set(Object.keys(audit.vulnerabilities ?? {}));
       const txt = `${o.nombre} ${o.rango} (existe ${ultima})`;
       const v = audit.vulnerabilities?.[o.nombre];
       // Solo bloquea de verdad si hay aviso y npm no ve arreglo dentro de las reglas actuales
-      (v && v.fixAvailable !== true ? cortosConAviso : cortos).push(txt);
+      (v && !v.fixAvailable ? cortosConAviso : cortos).push(txt);
     }
   }
   if (cortosConAviso.length) add('ROJO', 'S3', 'Override que bloquea la corrección de un aviso', cortosConAviso.join('\n'));
@@ -155,7 +175,7 @@ if (!repo) {
     const runs = (await api('/actions/runs?event=dynamic&per_page=100')).workflow_runs.filter((r) => r.path?.includes('dependabot'));
     const recientes = runs.filter((r) => r.conclusion === 'failure' && dias(r.created_at) <= 7);
     const porPaquete = new Map();
-    for (const r of recientes) { const p = r.name.match(/for (\S+) - Update/)?.[1] ?? r.name; porPaquete.set(p, r); }
+    for (const r of recientes) { const p = r.name.match(/for (\S+) - Update/)?.[1] ?? r.name; if (!porPaquete.has(p)) porPaquete.set(p, r); } // la API da primero el más reciente
     const rojos = [], amarillos = [];
     for (const [p, r] of porPaquete) {
       const hay = runs.some((x) => x.conclusion === 'success' && x.name.includes(`for ${p} `) && new Date(x.created_at) > new Date(r.created_at));
@@ -175,7 +195,7 @@ if (!repo) {
     if (viejas7.length) add('AMARILLO', 'S6', 'PR de Dependabot abiertas más de 7 días', viejas7.map(fila).join('\n'));
     if (sinDueno.length) add('AMARILLO', 'S6', 'PR de Dependabot sin responsable asignado', sinDueno.map(fila).join('\n'));
     // Aviso con arreglo disponible pero sin PR de Dependabot ni run reciente (caso ws del 02-12-2026)
-    const sinPr = [...vulnerables].filter((n) => audit.vulnerabilities[n].fixAvailable === true
+    const sinPr = [...vulnerables].filter((n) => Boolean(audit.vulnerabilities[n].fixAvailable)
       && !prs.some((p) => p.title.includes(` ${n} `) || p.head?.ref?.includes(n))
       && !runs.some((r) => r.name.includes(`for ${n} `) && dias(r.created_at) <= 7));
     if (sinPr.length) add('AMARILLO', 'S6', 'Aviso con arreglo disponible y sin PR de Dependabot (si sigue así en el run de mañana, escalar)', sinPr.join('\n'));
@@ -189,8 +209,13 @@ if (!repo) {
 {
   const f = '.github/dependabot.yml';
   if (!existsSync(f)) add('ROJO', 'S7', 'Falta .github/dependabot.yml');
-  else if (!/assignees:/.test(readFileSync(f, 'utf8'))) add('AMARILLO', 'S7', 'dependabot.yml sin assignees: las PR de Dependabot nacen sin dueño');
-  else add('OK', 'S7', 'dependabot.yml asigna dueño a las PR');
+  else {
+    const bloques = readFileSync(f, 'utf8').split(/^\s*-\s*package-ecosystem:/m).slice(1);
+    const sin = bloques.filter((b) => !/^\s*assignees:/m.test(b)).map((b) => b.trim().split(/\s/)[0]);
+    if (!bloques.length) add('ROJO', 'S7', 'dependabot.yml sin entradas package-ecosystem');
+    else if (sin.length) add('AMARILLO', 'S7', 'Entradas de dependabot.yml sin assignees: sus PR nacen sin dueño', sin.join('\n'));
+    else add('OK', 'S7', `dependabot.yml asigna dueño en las ${bloques.length} entradas`);
+  }
 }
 
 // ---- Informe
