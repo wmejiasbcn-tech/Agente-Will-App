@@ -5,6 +5,8 @@
 // En Actions:  lo lanza .github/workflows/salud-dependencias.yml (necesita GITHUB_TOKEN para mirar Dependabot).
 // Salida: informe en texto (y en el resumen del run). Código de salida 1 si hay algún ROJO,
 // salvo en MODO=informe (PRs), donde siempre sale 0.
+// Regla: si una comprobación no puede ejecutarse (registro npm o GitHub caídos), se informa como
+// «NO comprobado» y nunca como verde.
 import { spawnSync } from 'node:child_process';
 import { readFileSync, existsSync, appendFileSync } from 'node:fs';
 
@@ -32,9 +34,10 @@ const lock = existsSync('package-lock.json') ? json(readFileSync('package-lock.j
     add('ROJO', 'S1', 'No existe package-lock.json', 'Sin él, cada instalación puede traer versiones distintas.');
   } else {
     const r = run('npm', ['ls', '--all', '--json']);
-    const d = json(r.stdout) ?? {};
-    const problemas = d.problems ?? [];
-    if (problemas.length) add('ROJO', 'S1', `package-lock.json con ${problemas.length} problema(s)`, problemas.slice(0, 8).join('\n'));
+    const d = json(r.stdout);
+    const problemas = d?.problems ?? [];
+    if (!d || d.error || !d.name) add('ROJO', 'S1', 'npm ls no pudo ejecutarse: lockfile NO comprobado (esto no es un verde)', (r.stderr || '').slice(0, 400));
+    else if (problemas.length) add('ROJO', 'S1', `package-lock.json con ${problemas.length} problema(s)`, problemas.slice(0, 8).join('\n'));
     else add('OK', 'S1', 'package-lock.json coherente con package.json');
   }
 }
@@ -62,7 +65,11 @@ const lock = existsSync('package-lock.json') ? json(readFileSync('package-lock.j
 }
 
 // ---- S3. Los overrides (reglas que obligan a una versión) siguen haciendo falta y no se quedan cortos
-const audit = (() => { const r = run('npm', ['audit', '--json']); return json(r.stdout) ?? {}; })();
+// Si npm audit falla (registro caído, red), el resultado NO puede contar como «sin avisos».
+const auditRun = run('npm', ['audit', '--json']);
+const auditJson = json(auditRun.stdout);
+const auditOk = Boolean(auditJson && auditJson.metadata && !auditJson.error);
+const audit = auditOk ? auditJson : {};
 const vulnerables = new Set(Object.keys(audit.vulnerabilities ?? {}));
 {
   const planos = [];
@@ -88,30 +95,48 @@ const vulnerables = new Set(Object.keys(audit.vulnerabilities ?? {}));
   if (cortosConAviso.length) add('ROJO', 'S3', 'Override que bloquea la corrección de un aviso', cortosConAviso.join('\n'));
   if (sobrantes.length) add('AMARILLO', 'S3', 'Override que ya no tiene paquete al que aplicarse (sobra)', sobrantes.join('\n'));
   if (cortos.length) add('INFO', 'S3', 'Overrides que fijan una versión mayor anterior a la última existente (hoy sin aviso)', cortos.join('\n'));
-  if (!cortosConAviso.length && !sobrantes.length) add('OK', 'S3', `${planos.length} overrides comprobados: ninguno sobra ni bloquea un aviso`);
+  if (!auditOk) add('AMARILLO', 'S3', 'Overrides sin contraste con avisos (npm audit no respondió)');
+  else if (!cortosConAviso.length && !sobrantes.length) add('OK', 'S3', `${planos.length} overrides comprobados: ninguno sobra ni bloquea un aviso`);
 }
 
 // ---- S4. Avisos de seguridad conocidos (npm audit)
 {
   const v = audit.vulnerabilities ?? {};
+  if (!auditOk) add('ROJO', 'S4', 'npm audit no pudo ejecutarse: avisos de seguridad NO comprobados (esto no es un verde)', (auditRun.stderr || '').slice(0, 400));
   const lista = Object.entries(v).map(([n, d]) => `${n} (${d.severity}${d.fixAvailable ? '' : ', sin arreglo disponible'})`);
   const graves = Object.values(v).filter((d) => ['high', 'critical'].includes(d.severity)).length;
   if (graves) add('ROJO', 'S4', `${lista.length} paquete(s) con aviso de seguridad, ${graves} alto/crítico`, lista.join('\n'));
   else if (lista.length) add('AMARILLO', 'S4', `${lista.length} paquete(s) con aviso de seguridad (moderado/bajo)`, lista.join('\n'));
-  else add('OK', 'S4', 'npm audit sin avisos');
+  else if (auditOk) add('OK', 'S4', 'npm audit sin avisos');
 }
 
 // ---- S5. Dependencias directas muy atrasadas (informativo: Dependabot de versiones está en 0 PR por decisión)
 {
   const r = run('npm', ['outdated', '--json']);
-  const d = json(r.stdout) ?? {};
+  const crudo = json(r.stdout || '{}');
+  const fallo = !crudo || Boolean(crudo.error);
+  const d = fallo ? {} : crudo;
+  if (fallo) add('INFO', 'S5', 'npm outdated no pudo ejecutarse (no comprobado)', String(crudo?.error?.summary ?? r.stderr ?? '').slice(0, 300));
   const atrasadas = Object.entries(d).filter(([n]) => pkg.dependencies?.[n] || pkg.devDependencies?.[n])
     .map(([n, x]) => ({ n, actual: x.current, ultima: x.latest, saltos: major(x.latest) - major(x.current) }))
     .filter((x) => x.saltos >= 1);
   const muy = atrasadas.filter((x) => x.saltos >= 2);
   if (muy.length) add('INFO', 'S5', 'Dependencias directas con 2 o más versiones mayores de retraso (revisión trimestral)', muy.map((x) => `${x.n} ${x.actual} → ${x.ultima}`).join('\n'));
   if (atrasadas.length) add('INFO', 'S5', `${atrasadas.length} dependencia(s) directa(s) con versión mayor nueva`, atrasadas.map((x) => `${x.n} ${x.actual} → ${x.ultima}`).join('\n'));
-  else add('OK', 'S5', 'Sin dependencias directas atrasadas una versión mayor');
+  else if (!fallo) add('OK', 'S5', 'Sin dependencias directas atrasadas una versión mayor');
+}
+
+// ---- S8. Firmas del registro npm (cadena de suministro): cada paquete instalado está firmado por el registro
+{
+  const r = run('npm', ['audit', 'signatures', '--json']);
+  const d = json(r.stdout);
+  if (!d || d.error) add('ROJO', 'S8', 'npm audit signatures no pudo ejecutarse: firmas NO comprobadas (esto no es un verde)', String(d?.error?.summary ?? r.stderr ?? '').slice(0, 400));
+  else {
+    const malas = [...(d.invalid ?? []), ...(d.missing ?? [])].map((x) => `${x.name}@${x.version}`);
+    if ((d.invalid ?? []).length) add('ROJO', 'S8', 'Paquetes con firma del registro NO válida (posible paquete manipulado): no fusionar ni desplegar', malas.join('\n'));
+    else if (malas.length) add('AMARILLO', 'S8', 'Paquetes sin firma del registro', malas.join('\n'));
+    else add('OK', 'S8', 'Todas las firmas del registro npm son válidas');
+  }
 }
 
 // ---- S6. Dependabot: runs en error y PR sin dueño o con demasiada espera (necesita GITHUB_TOKEN)
