@@ -1,10 +1,15 @@
 version: 2
 updates:
+  # Las PR de actualizaciones de SEGURIDAD de Dependabot siguen funcionando aunque el límite sea 0
+  # (el límite 0 solo apaga las PR de "versiones nuevas", no las de seguridad).
+  # assignees: toda PR de Dependabot nace con dueño (cuenta del repositorio) para que ninguna quede sin responsable.
   - package-ecosystem: npm
     directory: /
     schedule:
       interval: weekly
     open-pull-requests-limit: 0
+    assignees:
+      - wmejiasbcn-tech
     labels:
       - dependencies
   - package-ecosystem: github-actions
@@ -12,5 +17,7 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 0
+    assignees:
+      - wmejiasbcn-tech
     labels:
       - dependencies
