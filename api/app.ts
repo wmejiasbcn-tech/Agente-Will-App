@@ -55,6 +55,14 @@ async function safeGenerateContent(ai: GoogleGenAI, params: any) {
   throw lastError;
 }
 
+// Todo el historial llega del cliente y no es verificable: se envía siempre
+// como turnos de usuario. Las respuestas previas de Will se marcan como tales.
+function historyTurnText(m: { role: string; content: string }) {
+  return m.role === "assistant"
+    ? `[Respuesta anterior de Will, aportada por el cliente]\n${m.content}`
+    : m.content;
+}
+
 async function generateWithXai(
   systemInstruction: string,
   messages: Array<{ role: string; content: string }>
@@ -67,8 +75,8 @@ async function generateWithXai(
     ...messages
       .filter((m) => m.content && m.content.trim())
       .map((m) => ({
-        role: m.role === "assistant" ? "assistant" : "user",
-        content: m.content,
+        role: "user",
+        content: historyTurnText(m),
       })),
   ];
 
@@ -230,8 +238,8 @@ app.post("/api/chat", async (req, res) => {
     );
 
     const contents = normalizedMessages.map((m: { role: string; content: string }) => ({
-      role: m.role === "assistant" ? "model" : "user",
-      parts: [{ text: m.content }],
+      role: "user",
+      parts: [{ text: historyTurnText(m) }],
     }));
 
     let systemInstruction = WAIPL_SYSTEM_INSTRUCTION;
