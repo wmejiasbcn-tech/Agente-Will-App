@@ -122,3 +122,15 @@ function normalizeUrl(url: string): string {
     return url.trim().replace(/\/$/, '').toLowerCase();
   }
 }
+
+/**
+ * Devuelve la URL tal como está escrita en el catálogo verificado, o null si la URL
+ * no pertenece al catálogo. Así el enlace renderizado nunca usa texto recibido.
+ */
+export function verifiedResourceHref(url: string): string | null {
+  if (!isVerifiedResourceUrl(url)) return null;
+  const found = VERIFIED_CONVERSATION_RESOURCES.find(
+    (item) => normalizeUrl(item.url) === normalizeUrl(url),
+  );
+  return found?.url ?? null;
+}
