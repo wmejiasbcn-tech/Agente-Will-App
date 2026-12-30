@@ -35,6 +35,7 @@ import { WillConversationResources } from './WillConversationResources';
 import {
   isVerifiedResourceUrl,
   labelForVerifiedUrl,
+  verifiedResourceHref,
 } from '../data/conversationResources';
 import { isVetoedUrl, scrubVetoedText } from '../utils/resourceVeto';
 
@@ -73,13 +74,14 @@ function WillSpoken({ text }: { text: string }) {
           );
         }
         if (/^https?:\/\//.test(part)) {
-          if (isVetoedUrl(part) || !isVerifiedResourceUrl(part)) {
+          const verifiedHref = verifiedResourceHref(part);
+          if (isVetoedUrl(part) || !verifiedHref) {
             return <React.Fragment key={i}>{part}</React.Fragment>;
           }
           return (
             <a
               key={i}
-              href={part}
+              href={verifiedHref}
               target="_blank"
               rel="noreferrer"
               className="text-[#e8c37a] underline underline-offset-4"
